@@ -1730,6 +1730,97 @@ test "cdp.target: a page with a popup navigates in place, and closing it closes 
     try testing.expectEqual(0, bc.session.pages.items.len);
 }
 
+// The page navigates in place, so its old document is gone when the request
+// fails: only the error document can give it an execution context (issue #5489).
+test "cdp.target: a failed navigation of a page with a popup commits an error document" {
+    testing.silenceLog(&.{.frame});
+
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const a = (try createTargets(&ctx, 1))[0];
+    const session_id = a.session_id.?;
+    const bc = &ctx.cdp().browser_context.?;
+    try navigateTarget(&ctx, a, 2, "cdp/dom1.html");
+    try ctx.processMessage(.{ .id = 3, .method = "Runtime.enable", .sessionId = session_id });
+    try ctx.processMessage(.{ .id = 4, .method = "Runtime.evaluate", .sessionId = session_id, .params = .{ .expression = "window.w = window.open('about:blank', 'p'); 1" } });
+    const popup_session_id = bc.targets.items[1].session_id.?;
+
+    // Nothing listens on port 65534.
+    const url = "http://127.0.0.1:65534/unreachable";
+    try ctx.processMessage(.{ .id = 5, .method = "Page.navigate", .sessionId = session_id, .params = .{ .url = url } });
+    var runner = a.session.runner(.{});
+    try runner.waitForFrame(a.frame_id.?, 2000, .{ .until = .done });
+    try ctx.expectSentResult(.{ .errorText = "CouldntConnect" }, .{ .id = 5 });
+
+    // Page.frameNavigated, once, then the new context, then the answer, once.
+    var steps: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (try ctx.getSentMessage(i)) |msg| : (i += 1) {
+        if (msg.object.get("id")) |msg_id| {
+            if (msg_id.integer == 5) try steps.append(testing.arena_allocator, 'A');
+            continue;
+        }
+        const method = msg.object.get("method").?.string;
+        const params = msg.object.get("params").?.object;
+        if (std.mem.eql(u8, method, "Page.frameNavigated")) {
+            if (std.mem.eql(u8, params.get("frame").?.object.get("url").?.string, url)) try steps.append(testing.arena_allocator, 'N');
+        } else if (std.mem.eql(u8, method, "Runtime.executionContextCreated") and std.mem.findScalar(u8, steps.items, 'N') != null) {
+            try steps.append(testing.arena_allocator, 'C');
+        }
+    }
+    try testing.expectEqualSlices(u8, "NCA", steps.items);
+
+    try ctx.processMessage(.{ .id = 6, .method = "Runtime.evaluate", .sessionId = session_id, .params = .{ .expression = "location.href + ' ' + origin + ' ' + document.querySelector('h1').textContent" } });
+    try ctx.expectSentResult(.{ .result = .{ .type = "string", .value = url ++ " null Navigation failed" } }, .{ .id = 6 });
+
+    // The popup still reaches the page through its opener, and can navigate it.
+    try ctx.processMessage(.{ .id = 7, .method = "Runtime.evaluate", .sessionId = popup_session_id, .params = .{ .expression = "opener.location = 'http://127.0.0.1:9582/src/browser/tests/cdp/dom2.html'; opener.closed" } });
+    try ctx.expectSentResult(.{ .result = .{ .type = "boolean", .value = false } }, .{ .id = 7 });
+    try runner.waitForFrame(a.frame_id.?, 2000, .{ .until = .done });
+    try ctx.processMessage(.{ .id = 8, .method = "Runtime.evaluate", .sessionId = session_id, .params = .{ .expression = "location.pathname + ' ' + (window.open('', 'p').opener === window)" } });
+    try ctx.expectSentResult(.{ .result = .{ .type = "string", .value = "/src/browser/tests/cdp/dom2.html true" } }, .{ .id = 8 });
+}
+
+test "cdp.target: a canceled navigation of a page with a popup announces no error document" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const a = (try createTargets(&ctx, 1))[0];
+    const session_id = a.session_id.?;
+    try navigateTarget(&ctx, a, 2, "cdp/dom1.html");
+    try ctx.processMessage(.{ .id = 3, .method = "Runtime.evaluate", .sessionId = session_id, .params = .{ .expression = "window.w = window.open('about:blank'); 1" } });
+    const navigated = (try sentEvents(&ctx, "Page.frameNavigated")).len;
+
+    // Slow origin: stopped before any headers arrive.
+    try ctx.processMessage(.{ .id = 4, .method = "Page.navigate", .sessionId = session_id, .params = .{ .url = "http://127.0.0.1:9582/src/browser/tests/hi.html?delay_ms=1000" } });
+    try ctx.processMessage(.{ .id = 5, .method = "Page.stopLoading", .sessionId = session_id });
+    try ctx.expectSentResult(.{ .errorText = "net::ERR_ABORTED" }, .{ .id = 4 });
+    try ctx.expectSentResult(null, .{ .id = 5 });
+    try testing.expectEqual(navigated, (try sentEvents(&ctx, "Page.frameNavigated")).len);
+}
+
+test "cdp.target: a failed iframe navigation announces no error document" {
+    testing.silenceLog(&.{.frame});
+
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const a = (try createTargets(&ctx, 1))[0];
+    const session_id = a.session_id.?;
+    try navigateTarget(&ctx, a, 2, "cdp/dom1.html");
+    try ctx.processMessage(.{ .id = 3, .method = "Runtime.evaluate", .sessionId = session_id, .params = .{ .expression = "const f = document.createElement('iframe'); f.src = 'http://127.0.0.1:65534/unreachable'; f.onload = () => window.loaded = true; document.body.append(f); 1" } });
+    var runner = a.session.runner(.{});
+    try runner.waitForFrame(a.frame_id.?, 2000, .{ .until = .done });
+
+    try ctx.processMessage(.{ .id = 4, .method = "Runtime.evaluate", .sessionId = session_id, .params = .{ .expression = "window.loaded" } });
+    try ctx.expectSentResult(.{ .result = .{ .type = "boolean", .value = true } }, .{ .id = 4 });
+    for (try sentEvents(&ctx, "Page.frameNavigated")) |msg| {
+        const url = msg.object.get("params").?.object.get("frame").?.object.get("url").?.string;
+        try testing.expect(std.mem.endsWith(u8, url, "/unreachable") == false);
+    }
+}
+
 test "cdp.target: a popup is reported and attached, and window.close() destroys its target" {
     var ctx = try testing.context();
     defer ctx.deinit();

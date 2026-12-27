@@ -2268,6 +2268,13 @@ fn frameErrorCallback(ctx: *anyopaque, err: anyerror) void {
             }
             return;
         };
+    }
+
+    // A root that navigates in place (see Session.navigateRootInPlace) has
+    // nothing to commit, but its old document is gone too: without this, CDP
+    // has no execution context for the page. _http_status is set once the
+    // headers have announced the navigation.
+    if (self.parent == null and self._http_status == null and err != error.TransferCanceled) {
         // Like Chrome, the error document's frameNavigated goes out before
         // the Page.navigate answer: a client that starts its next navigation
         // on that answer would otherwise take this document's events for it.
@@ -2308,9 +2315,8 @@ fn navigateFailed(self: *Frame, err: anyerror) void {
     });
 }
 
-// The parts of frameHeaderDoneCallback an error document committed in place of
-// a pending root navigation needs. Like Chrome's error page, its origin is
-// opaque.
+// The parts of frameHeaderDoneCallback the error document of a failed root
+// navigation needs. Like Chrome's error page, its origin is opaque.
 fn errorPageNavigated(self: *Frame) !void {
     self.origin = null;
     try self.js.setOrigin(null);
