@@ -86,6 +86,7 @@ pub const observers = @import("frame/observers.zig");
 pub const user_input = @import("frame/user_input.zig");
 pub const node_factory = @import("frame/node_factory.zig");
 pub const css_animations = @import("frame/css_animations.zig");
+pub const css_imports = @import("frame/css_imports.zig");
 
 const log = lp.log;
 const String = lp.String;
@@ -175,6 +176,7 @@ _intersection: observers.Intersection = .{},
 _rendering: observers.Rendering = .{},
 
 _css_animations: css_animations.State = .{},
+_css_imports: css_imports.State = .{},
 
 // resolved url => preloaded stylesheet
 _preloaded_stylesheets: std.StringHashMapUnmanaged(*preload.Stylesheet) = .empty,
@@ -1767,6 +1769,10 @@ fn _documentIsComplete(self: *Frame) !void {
     }
     if (self.loadEventsAborted()) return;
 
+    // A <style>'s imports delay the load event, like a <link>'s sheet
+    css_imports.loadQueued(self);
+    if (self.loadEventsAborted()) return;
+
     // Run element load/error events before window.load.
     try self.dispatchQueuedEvents();
     if (self.loadEventsAborted()) return;
@@ -2822,43 +2828,11 @@ pub fn loadExternalStylesheet(self: *Frame, link: *Element.Html.Link, href: []co
     sm.is_evaluating = true;
     defer sm.endEvaluationWindow(was_evaluating);
 
-    var response = switch (preload.takeStylesheet(self, resolved)) {
-        .response => |res| res,
-        .none => blk: { // wasn't preloaded
-            // `syncRequest` below registers a blocking request for this frame; the
-            // client's dispatcher holds back every OTHER transfer's callbacks for
-            // the frame while it's registered (they'd run JS on the parser's stack)
-            // and delivers them on the next tick after the sync fetch returns.
-            const transfer = self.stylesheetRequest(resolved) catch |err| {
-                log.debug(.http, "external stylesheet fetch", .{ .err = err, .url = resolved });
-                return self.queueLinkEvent(link, .@"error", generation);
-            };
-            break :blk transfer.submitSync(.{}) catch |err| {
-                log.debug(.http, "external stylesheet fetch", .{ .err = err, .url = resolved });
-                return self.queueLinkEvent(link, .@"error", generation);
-            };
-        },
-        .err => {
-            // already logged
-            return self.queueLinkEvent(link, .@"error", generation);
-        },
+    var fetched = self.fetchStylesheet(arena.allocator(), resolved) catch {
+        // already logged
+        return self.queueLinkEvent(link, .@"error", generation);
     };
-
-    defer response.deinit();
-
-    if (response.status < 200 or response.status >= 300) {
-        log.info(.http, "external stylesheet status", .{ .status = response.status, .url = resolved });
-        return self.queueLinkEvent(link, .@"error", generation);
-    }
-
-    if (response.body.items().len > MAX_STYLESHEET_BYTES) {
-        log.debug(.http, "external stylesheet too large", .{
-            .bytes = response.body.items().len,
-            .max = MAX_STYLESHEET_BYTES,
-            .url = resolved,
-        });
-        return self.queueLinkEvent(link, .@"error", generation);
-    }
+    defer fetched.deinit();
 
     // Reuse the cached sheet on re-fetch (href mutation on a connected
     // link) so `document.styleSheets` keeps a single entry per <link>
@@ -2882,19 +2856,73 @@ pub fn loadExternalStylesheet(self: *Frame, link: *Element.Html.Link, href: []co
 
     // Parse first, only swap `_href` on success: a parse failure in `replaceRules`
     // leaves the old rules, so `_href` stays consistent with them.
-    const content_type: ?Mime = if (response.content_type) |value|
-        Mime.parse(value) catch null
-    else
-        null;
-    const protocol_charset = if (content_type) |*mime| mime.explicitCharset() else null;
-    const text = try css_charset.decode(arena.allocator(), response.body.items(), protocol_charset, self.charset);
-    sheet.replaceRules(text, self) catch |err| {
+    sheet.replaceRules(fetched.text, self) catch |err| {
         log.debug(.http, "external stylesheet parse", .{ .err = err, .url = resolved });
         return self.queueLinkEvent(link, .@"error", generation);
     };
     sheet._href = try self.page_arena.dupe(u8, resolved);
 
-    try self.queueLinkEvent(link, .load, generation);
+    const imported = try css_imports.load(self, sheet);
+    try self.queueLinkEvent(link, if (imported) .load else .@"error", generation);
+}
+
+pub const FetchedStylesheet = struct {
+    // The response's, or the arena's when it had to be decoded
+    text: []const u8,
+    response: HttpClient.SyncResponse,
+
+    pub fn deinit(self: *FetchedStylesheet) void {
+        self.response.deinit();
+    }
+};
+
+// Synchronously fetch the sheet of a `<link rel=stylesheet>` or an `@import`,
+// as UTF-8. The caller holds the script manager's `is_evaluating`, see
+// loadExternalStylesheet. Errors are logged here.
+pub fn fetchStylesheet(self: *Frame, arena: Allocator, url: [:0]const u8) !FetchedStylesheet {
+    var response = switch (preload.takeStylesheet(self, url)) {
+        .response => |res| res,
+        .none => blk: { // wasn't preloaded
+            // `syncRequest` below registers a blocking request for this frame; the
+            // client's dispatcher holds back every OTHER transfer's callbacks for
+            // the frame while it's registered (they'd run JS on the parser's stack)
+            // and delivers them on the next tick after the sync fetch returns.
+            const transfer = self.stylesheetRequest(url) catch |err| {
+                log.debug(.http, "external stylesheet fetch", .{ .err = err, .url = url });
+                return err;
+            };
+            break :blk transfer.submitSync(.{}) catch |err| {
+                log.debug(.http, "external stylesheet fetch", .{ .err = err, .url = url });
+                return err;
+            };
+        },
+        .err => |err| return err, // already logged
+    };
+    errdefer response.deinit();
+
+    if (response.status < 200 or response.status >= 300) {
+        log.info(.http, "external stylesheet status", .{ .status = response.status, .url = url });
+        return error.BadStatus;
+    }
+
+    if (response.body.items().len > MAX_STYLESHEET_BYTES) {
+        log.debug(.http, "external stylesheet too large", .{
+            .bytes = response.body.items().len,
+            .max = MAX_STYLESHEET_BYTES,
+            .url = url,
+        });
+        return error.StylesheetTooLarge;
+    }
+
+    const content_type: ?Mime = if (response.content_type) |value|
+        Mime.parse(value) catch null
+    else
+        null;
+    const protocol_charset = if (content_type) |*mime| mime.explicitCharset() else null;
+    return .{
+        .text = try css_charset.decode(arena, response.body.items(), protocol_charset, self.charset),
+        .response = response,
+    };
 }
 
 // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#iframe-load-event-steps

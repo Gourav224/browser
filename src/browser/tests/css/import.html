@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<meta charset="UTF-8">
+<head>
+  <meta name=lp-mode content=test>
+  <script src="../testing.js"></script>
+  <link id="main" rel="stylesheet" href="import/main.css">
+  <style id="inline">
+    /* relative to the document */
+    @import "import/script.css";
+    .inline-own { display: none; }
+  </style>
+</head>
+<body>
+  <div id="issue"><p>shown</p><p class="imported">imported</p></div>
+  <p class="own">own</p>
+  <p class="order">order</p>
+  <p class="nested">nested</p>
+  <p class="deep">deep</p>
+  <p class="nested-bg">nested-bg</p>
+  <p class="print">print</p>
+  <p class="screen">screen</p>
+  <p class="layered">layered</p>
+  <p class="supported">supported</p>
+  <p class="unsupported">unsupported</p>
+  <p class="late">late</p>
+  <p class="script-hide">script-hide</p>
+  <p class="inline-own">inline-own</p>
+
+  <script id="helpers">
+    const style = (selector) => getComputedStyle(document.querySelector(selector));
+    const settled = (el) => new Promise(resolve => {
+      el.addEventListener('load', () => resolve('load'), { once: true });
+      el.addEventListener('error', () => resolve('error'), { once: true });
+    });
+    // An element of its own, and how to read its display
+    const probe = (root, className) => {
+      const el = root.appendChild(document.createElement('p'));
+      el.className = className;
+      return () => getComputedStyle(el).display;
+    };
+    const shadow = () => document.body.appendChild(document.createElement('div')).attachShadow({ mode: 'open' });
+    const until = async (condition) => {
+      for (let i = 0; i < 200 && !condition(); i++) {
+        await new Promise(resolve => setTimeout(resolve, 5));
+      }
+    };
+    testing.expectEqual('function', typeof style);
+  </script>
+
+  <script id="import_applies">
+  {
+    testing.expectEqual('none', style('.imported').display);
+    testing.expectEqual('shown', document.getElementById('issue').innerText.trim());
+    testing.expectEqual('none', style('.own').display);
+  }
+  </script>
+
+  <script id="import_order">
+  {
+    // Imported rules come first, in the order of the imports
+    testing.expectEqual('rgb(0, 0, 1)', style('.order').color);
+    testing.expectEqual('move', style('.order').cursor);
+  }
+  </script>
+
+  <script id="import_nested">
+  {
+    // nested.css also imports main.css and itself
+    testing.expectEqual('none', style('.nested').display);
+    testing.expectEqual('none', style('.deep').display);
+    const url = new URL('import/nested/rel.png', location.href).href;
+    testing.expectEqual(`url("${url}")`, style('.nested-bg').backgroundImage);
+  }
+  </script>
+
+  <script id="import_conditions">
+  {
+    testing.expectEqual('block', style('.print').display);
+    testing.expectEqual('none', style('.screen').display);
+    testing.expectEqual('none', style('.supported').display);
+    testing.expectEqual('block', style('.unsupported').display);
+  }
+  </script>
+
+  <script id="import_layer">
+  {
+    // Its layer loses to an unlayered rule that comes before
+    testing.expectEqual('rgb(0, 1, 0)', style('.layered').color);
+    testing.expectEqual('wait', style('.layered').cursor);
+  }
+  </script>
+
+  <script id="import_after_a_rule_ignored">
+  {
+    testing.expectEqual('block', style('.late').display);
+  }
+  </script>
+
+  <script id="import_in_style">
+  {
+    testing.expectEqual('none', style('.script-hide').display);
+    testing.expectEqual('none', style('.inline-own').display);
+  }
+  </script>
+
+  <script id="import_not_listed">
+  {
+    // Only the sheets that import are the document's
+    testing.expectEqual(2, document.styleSheets.length);
+    const rules = document.styleSheets[1].cssRules;
+    testing.expectEqual(2, rules.length);
+    testing.expectEqual(3, rules[0].type);
+  }
+  </script>
+
+  <script id="import_failed" type=module>
+    const state = await testing.async();
+    testing.beginBrowserLog('Chrome logs the failed loads');
+    const results = [];
+    for (const href of ['import/failed.css', 'import/failed_nested.css']) {
+      const root = shadow();
+      const imported = probe(root, 'imported');
+      const own = probe(root, 'beside-failed');
+      const link = document.createElement('link');
+      link.rel = 'stylesheet';
+      link.href = href;
+      const event = settled(link);
+      root.appendChild(link);
+      await event;
+      results.push([imported(), own()]);
+      if (href === 'import/failed.css') {
+        results.push(await event);
+      }
+    }
+    testing.endBrowserLog();
+
+    state.resolve();
+    await state.done(() => {
+      // The other import and the sheet's own rules apply
+      testing.expectEqual([['none', 'none'], 'error', ['none', 'none']], results);
+    });
+  </script>
+
+  <script id="import_style_text_changes" type=module>
+    const state = await testing.async();
+    // Connected first, then given its text, as style-loader does
+    const root = shadow();
+    const display = probe(root, 'script-hide');
+    const style = document.createElement('style');
+    root.appendChild(style);
+    const before = display();
+    style.appendChild(document.createTextNode('@import "import/script.css";'));
+    await until(() => display() === 'none');
+    const after = display();
+
+    style.textContent = '.other {}';
+    const replaced = display();
+    style.textContent = '@import url("import/script.css"); .other {}';
+    await until(() => display() === 'none');
+    const again = display();
+    style.sheet.deleteRule(0);
+    const deleted = display();
+
+    state.resolve();
+    await state.done(() => {
+      testing.expectEqual(['block', 'none', 'block', 'none', 'block'], [before, after, replaced, again, deleted]);
+    });
+  </script>
+
+  <script>
+    // Text added while the page parses: window's load waits for its import
+    const at_load = (() => {
+      const root = shadow();
+      const display = probe(root, 'script-hide');
+      root.appendChild(document.createElement('style')).textContent = '@import "import/script.css";';
+      return new Promise(resolve => window.addEventListener('load', () => resolve(display())));
+    })();
+  </script>
+  <script id="import_delays_load" type=module>
+    const state = await testing.async();
+    const display = await at_load;
+    state.resolve();
+    await state.done(() => {
+      testing.expectEqual('none', display);
+    });
+  </script>
+
+  <script id="import_inserted_rule" type=module>
+    const state = await testing.async();
+    const root = shadow();
+    const display = probe(root, 'script-hide');
+    const style = document.createElement('style');
+    style.textContent = '.other {}';
+    root.appendChild(style);
+    const before = display();
+    style.sheet.insertRule('@import "import/script.css";', 0);
+    await until(() => display() === 'none');
+    const after = display();
+
+    state.resolve();
+    await state.done(() => {
+      testing.expectEqual(['block', 'none'], [before, after]);
+    });
+  </script>
+
+  <script id="import_replaced_link" type=module>
+    const state = await testing.async();
+    const link = document.createElement('link');
+    link.rel = 'stylesheet';
+    link.href = 'import/failed_nested.css';
+    const root = shadow();
+    const display = probe(root, 'imported');
+    let event = settled(link);
+    testing.beginBrowserLog('Chrome logs the failed load');
+    root.appendChild(link);
+    await event;
+    testing.endBrowserLog();
+    const before = display();
+    event = settled(link);
+    link.href = 'import/script.css';
+    await event;
+    const after = display();
+
+    state.resolve();
+    await state.done(() => {
+      testing.expectEqual(['none', 'block'], [before, after]);
+    });
+  </script>
+
+  <script id="import_same_text_other_url" type=module>
+    const state = await testing.async();
+    // Trees with the same rules share them, unless the imports differ
+    const linked = async (href) => {
+      const root = shadow();
+      const display = probe(root, 'deep');
+      const link = document.createElement('link');
+      link.rel = 'stylesheet';
+      link.href = href;
+      const event = settled(link);
+      root.appendChild(link);
+      await event;
+      return display;
+    };
+    const a = await linked(`data:text/css,${encodeURIComponent('@import "' + new URL('import/nested/deep.css', location.href) + '";')}`);
+    const b = await linked(`data:text/css,${encodeURIComponent('@import "' + new URL('import/script.css', location.href) + '";')}`);
+
+    state.resolve();
+    await state.done(() => {
+      testing.expectEqual(['none', 'block'], [a(), b()]);
+    });
+  </script>
+</body>

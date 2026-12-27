@@ -25,6 +25,8 @@ const Factory = @import("../../../Factory.zig");
 
 const Node = @import("../../Node.zig");
 const Element = @import("../../Element.zig");
+const CData = @import("../../CData.zig");
+const Import = @import("../../../css/Import.zig");
 const CSSStyleSheet = @import("../../css/CSSStyleSheet.zig");
 const StyleSheetList = @import("../../css/StyleSheetList.zig");
 const DOMTokenList = @import("../../collections.zig").DOMTokenList;
@@ -97,7 +99,35 @@ pub fn styleAddedCallback(self: *Style, frame: *Frame) !void {
         return;
     }
 
-    try frame.queueLoad(self.asHtml());
+    const imported = try self.loadImports(frame);
+    try frame.queueElementEvent(self.asHtml(), if (imported) .load else .@"error");
+}
+
+/// Loads what its @import rules name. False when one failed. `frame` is its
+/// document's.
+pub fn loadImports(self: *Style, frame: *Frame) !bool {
+    const sheet = self._sheet orelse return true;
+    if (self.canImport() == false) {
+        return true;
+    }
+    try sheet.ensureParsed(frame);
+    return Frame.css_imports.load(frame, sheet);
+}
+
+// From the start of the text: most sheets have no @import, and aren't parsed
+// until they're used.
+fn canImport(self: *Style) bool {
+    var it = self.asNode().childrenIterator();
+    while (it.next()) |child| {
+        const data = child.is(CData) orelse continue;
+        if (data.is(CData.Text) == null) {
+            continue;
+        }
+        if (Import.canFollow(data.getData().str())) |can| {
+            return can;
+        }
+    }
+    return false;
 }
 
 // The disabled IDL attribute has no content attribute: it reads and writes
@@ -138,6 +168,12 @@ pub fn childrenChanged(self: *Style, frame: *Frame) void {
             lp.log.err(.browser, "style text changed", .{ .err = err });
             sheet.rulesModified(frame);
         };
+        if (self.canImport()) {
+            const owner = node.ownerFrame(frame) orelse return;
+            Frame.css_imports.queue(owner, self) catch |err| {
+                lp.log.err(.browser, "style imports", .{ .err = err });
+            };
+        }
         return;
     }
     const owner = node.ownerFrame(frame) orelse return;

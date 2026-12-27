@@ -173,6 +173,10 @@ fn getContentType(file_path: []const u8) []const u8 {
         return "text/javascript";
     }
 
+    if (std.mem.endsWith(u8, file_path, ".css")) {
+        return "text/css";
+    }
+
     if (std.mem.endsWith(u8, file_path, ".GB2312.html")) {
         return "text/html; charset=GB2312";
     }

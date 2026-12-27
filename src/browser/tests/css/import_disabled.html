@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<meta charset="UTF-8">
+<head>
+  <meta name=lp-mode content="skipped: runs with stylesheet loading off, Chrome always loads them">
+  <script src="../testing.js"></script>
+  <script>
+    const loaded = new Promise(resolve => window.onStyleLoad = resolve);
+  </script>
+  <style onload="onStyleLoad('load')" onerror="onStyleLoad('error')">
+    @import "import/hide.css";
+    .own { display: none; }
+  </style>
+</head>
+<body>
+  <p class="imported">imported</p>
+  <p class="own">own</p>
+
+  <script id="import_not_loaded" type=module>
+    const state = await testing.async();
+    const event = await loaded;
+    state.resolve();
+    await state.done(() => {
+      testing.expectEqual('load', event);
+      testing.expectEqual('block', getComputedStyle(document.querySelector('.imported')).display);
+      testing.expectEqual('none', getComputedStyle(document.querySelector('.own')).display);
+    });
+  </script>
+</body>

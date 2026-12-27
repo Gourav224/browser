@@ -24,6 +24,7 @@ const LayoutMemo = @import("LayoutMemo.zig");
 const text_measure = @import("text_measure.zig");
 
 const image = @import("css/image.zig");
+const Import = @import("css/Import.zig");
 const units = @import("css/units.zig");
 const Cascade = @import("css/Cascade.zig");
 const CssParser = @import("css/Parser.zig");
@@ -579,6 +580,7 @@ fn addStoredRules(self: *StyleManager, build_arena: Allocator, store: *const Rul
             .supports => try self.applySupportsRule(build_arena, entry, depth, layer, nest),
             .layer => try self.applyLayerRule(build_arena, entry, depth, layer, nest),
             .container => try self.applyContainerRule(build_arena, entry, depth, layer, nest),
+            .import => try self.applyImportRule(build_arena, store, entry, depth, layer),
             .keyframes => try self.addKeyframes(entry.text()),
             // The others (`@font-face`, …) hold nothing the cascade reads.
             else => {},
@@ -671,6 +673,36 @@ fn applyContainerRule(self: *StyleManager, build_arena: Allocator, entry: *const
     self.current_container = @intCast(self.container_rules.items.len);
     defer self.current_container = outer;
     try self.applyGroupRules(build_arena, entry, children, depth + 1, layer, nest);
+}
+
+/// Apply an `@import` rule: the rules of the sheet it brought in, as if they
+/// lived where the rule does. Its layer counts even when the sheet failed to
+/// load. `store` is the one `entry` is in.
+fn applyImportRule(self: *StyleManager, build_arena: Allocator, store: *const RuleStore, entry: *const RuleStore.Entry, depth: u8, layer: u16) Allocator.Error!void {
+    // One that isn't there wasn't in a valid position
+    const imported = store._sheet._imports.get(entry._id) orelse return;
+    const import = Import.parse(entry.text()) orelse return;
+    if (import.supported(build_arena) == false or try self.mediaMatches(import.media) == false) {
+        return;
+    }
+
+    var id = layer;
+    if (import.layer) |name| {
+        if (name.len == 0) {
+            id = try self.internAnonymousLayer(build_arena, layer);
+        } else if (isValidLayerName(name)) {
+            id = try self.registerLayerPath(build_arena, layer, name);
+        } else {
+            return;
+        }
+    }
+
+    const sheet = imported orelse return;
+    // current_sheet stays the importing one: that's what comes and goes
+    const outer = self.current_base;
+    self.current_base = try self.sheetBase(sheet);
+    defer self.current_base = outer;
+    try self.addStoredRules(build_arena, &sheet._store, depth + 1, id, null);
 }
 
 /// The rules of a grouping rule that applies. One nested in a style rule
@@ -4073,6 +4105,15 @@ fn truncateRules(self: *StyleManager, cut: u32) void {
     }
 }
 
+// The rules nested in a rule, or in the sheet it imports
+fn innerRules(store: *const RuleStore, entry: *const RuleStore.Entry) ?*const RuleStore {
+    if (entry._kind == .import) {
+        const sheet = CSSStyleSheet.importedSheet(store, entry) orelse return null;
+        return &sheet._store;
+    }
+    return entry._children;
+}
+
 // As deep as addStoredRules reads
 fn storeHasLayer(store: *const RuleStore, depth: u8) bool {
     if (depth >= MAX_AT_RULE_NESTING) {
@@ -4082,8 +4123,14 @@ fn storeHasLayer(store: *const RuleStore, depth: u8) bool {
         if (entry._kind == .layer) {
             return true;
         }
-        if (entry._children) |children| {
-            if (storeHasLayer(children, depth + 1)) {
+        if (entry._kind == .import) {
+            const import = Import.parse(entry.text()) orelse continue;
+            if (import.layer != null) {
+                return true;
+            }
+        }
+        if (innerRules(store, entry)) |inner| {
+            if (storeHasLayer(inner, depth + 1)) {
                 return true;
             }
         }
@@ -4328,9 +4375,11 @@ fn hashStore(hasher: *std.hash.Wyhash, store: *const RuleStore) void {
             hasher.update(std.mem.asBytes(&declaration._important));
             hasher.update(declaration.value());
         }
-        if (entry._children) |children| {
+        if (innerRules(store, entry)) |inner| {
             hasher.update("{");
-            hashStore(hasher, children);
+            // see rulesHash, an imported sheet's
+            hasher.update(inner._sheet._href orelse "");
+            hashStore(hasher, inner);
             hasher.update("}");
         }
     }
@@ -4380,12 +4429,15 @@ fn sameStore(a: *const RuleStore, b: *const RuleStore) bool {
                 return false;
             }
         }
-        if (x._children) |xc| {
-            const yc = y._children orelse return false;
-            if (sameStore(xc, yc) == false) {
+        if (innerRules(a, x)) |xi| {
+            const yi = innerRules(b, y) orelse return false;
+            if (std.mem.eql(u8, xi._sheet._href orelse "", yi._sheet._href orelse "") == false) {
                 return false;
             }
-        } else if (y._children != null) {
+            if (sameStore(xi, yi) == false) {
+                return false;
+            }
+        } else if (innerRules(b, y) != null) {
             return false;
         }
     }
@@ -12150,8 +12202,8 @@ fn storeMentionsKeyframes(store: *const RuleStore) bool {
             return true;
         }
         // A grouping rule's text is only its prelude
-        if (entry._children) |children| {
-            if (storeMentionsKeyframes(children)) {
+        if (innerRules(store, entry)) |inner| {
+            if (storeMentionsKeyframes(inner)) {
                 return true;
             }
         }

@@ -69,6 +69,11 @@ _next_rule_id: u32 = 0,
 // materialized from the RuleStore.
 _rule_views: std.AutoHashMapUnmanaged(u32, *CSSRule) = .empty,
 
+// The sheets the @import rules in _store brought in, by rule id. Null for one
+// that has none: it failed to load, or is part of a cycle. Only rules loaded in
+// a valid position are in it.
+_imports: std.AutoArrayHashMapUnmanaged(u32, ?*CSSStyleSheet) = .empty,
+
 _owner_rule: ?*CSSRule = null,
 _owner_node: ?*Element = null,
 _constructed: bool = false, // only when true can it be replaced
@@ -93,6 +98,15 @@ pub fn init(frame: *Frame) !*CSSStyleSheet {
 
 pub fn initWithOwner(owner: *Element, frame: *Frame) !*CSSStyleSheet {
     const self = try frame._factory.create(CSSStyleSheet{ ._owner_node = owner, ._parsed = false, ._store = undefined, ._detached_store = undefined });
+    self._store = .{ ._sheet = self };
+    self._detached_store = .{ ._sheet = self, ._detached = true };
+    return self;
+}
+
+/// The sheet of an @import rule. Nothing owns it: it's only reachable through
+/// the _imports of the one that has the rule.
+pub fn initImported(href: []const u8, frame: *Frame) !*CSSStyleSheet {
+    const self = try frame._factory.create(CSSStyleSheet{ ._href = href, ._parsed = true, ._store = undefined, ._detached_store = undefined });
     self._store = .{ ._sheet = self };
     self._detached_store = .{ ._sheet = self, ._detached = true };
     return self;
@@ -173,6 +187,42 @@ pub fn textChanged(self: *CSSStyleSheet, frame: *Frame) !void {
     self._parsed = false;
 }
 
+pub const PendingImport = struct {
+    id: u32,
+    text: []const u8,
+};
+
+/// The @import rules that have yet to load. Only @charset, @layer statements
+/// and unknown at-rules can precede one. The texts are copied: loading one can
+/// change the sheet.
+pub fn pendingImports(self: *const CSSStyleSheet, arena: std.mem.Allocator) ![]PendingImport {
+    var pending: std.ArrayList(PendingImport) = .empty;
+    for (self._store.entries()) |*entry| {
+        switch (entry._kind) {
+            .import => if (self._imports.contains(entry._id) == false) {
+                try pending.append(arena, .{ .id = entry._id, .text = try arena.dupe(u8, entry.text()) });
+            },
+            .charset, .unknown => {},
+            .layer => if (entry._children != null) break,
+            else => break,
+        }
+    }
+    return pending.items;
+}
+
+/// The @import rule `id` loaded, unless it's gone since.
+pub fn setImport(self: *CSSStyleSheet, id: u32, imported: ?*CSSStyleSheet, frame: *Frame) !void {
+    if (self._store.indexOf(id, 0) == null) {
+        return;
+    }
+    try self._imports.put(frame.page_group.recycling, id, imported);
+}
+
+/// The sheet an @import rule of `store` brought in.
+pub fn importedSheet(store: *const RuleStore, entry: *const Entry) ?*CSSStyleSheet {
+    return store._sheet._imports.get(entry._id) orelse null;
+}
+
 fn getOwnerRule(self: *const CSSStyleSheet) ?*CSSRule {
     return self._owner_rule;
 }
@@ -232,8 +282,26 @@ pub fn insertRule(self: *CSSStyleSheet, rule: []const u8, maybe_index: ?u32, fra
     if (self.ownerStyleManager(frame)) |style_manager| {
         style_manager.ruleInserted(self, index);
     }
+    if (entry._kind == .import) {
+        // The rule is in the sheet, an error would free it
+        self.loadInsertedImport(frame) catch |err| {
+            log.err(.browser, "insertRule import", .{ .err = err });
+        };
+    }
 
     return index;
+}
+
+// Not for a constructed sheet, where @import isn't allowed.
+fn loadInsertedImport(self: *CSSStyleSheet, frame: *Frame) !void {
+    const node = (self._owner_node orelse return).asNode();
+    if (node.isConnected() == false) {
+        return;
+    }
+    const owner = node.ownerFrame(frame) orelse return;
+    if (owner.isGoingAway() == false) {
+        _ = try Frame.css_imports.load(owner, self);
+    }
 }
 
 /// insertRule on a rule that holds rules. Either a grouping rule, or a style rule
@@ -484,6 +552,11 @@ fn nextRuleId(self: *CSSStyleSheet) !u32 {
 
 fn removeRule(self: *CSSStyleSheet, store: *RuleStore, index: u32, frame: *Frame) !void {
     const id = store.entries()[index]._id;
+    if (self._imports.fetchSwapRemove(id)) |kv| {
+        if (kv.value) |imported| {
+            try imported.removeAll(null, frame);
+        }
+    }
     const view = self._rule_views.get(id) orelse {
         // JS never saw it: free it
         var entry = store.take(index);
@@ -497,8 +570,14 @@ fn removeRule(self: *CSSStyleSheet, store: *RuleStore, index: u32, frame: *Frame
 }
 
 // `keeper`: see rulesReplacing
-fn removeAll(self: *CSSStyleSheet, keeper: ?*StyleManager, frame: *Frame) !void {
+fn removeAll(self: *CSSStyleSheet, keeper: ?*StyleManager, frame: *Frame) error{OutOfMemory}!void {
     const store = &self._store;
+
+    // The cascade has their rules as part of this sheet's
+    for (self._imports.values()) |imported| {
+        try (imported orelse continue).removeAll(keeper, frame);
+    }
+    self._imports.clearRetainingCapacity();
 
     const rule_views_count = self._rule_views.count();
     if (rule_views_count == 0) {
@@ -593,6 +672,15 @@ test "WebApi: CSSStyleSheet adopted" {
 
 test "WebApi: StyleSheetList order" {
     try testing.htmlRunner("css/stylesheet_order.html", .{ .load_resources = .{ .stylesheet = true } });
+}
+
+test "WebApi: CSS @import" {
+    testing.silenceLog(&.{.http});
+    try testing.htmlRunner("css/import.html", .{ .load_resources = .{ .stylesheet = true } });
+}
+
+test "WebApi: CSS @import with stylesheets off" {
+    try testing.htmlRunner("css/import_disabled.html", .{});
 }
 
 test "WebApi: CSSRule views" {
